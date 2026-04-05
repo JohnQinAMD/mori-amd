@@ -104,6 +104,47 @@ std::vector<std::pair<int, int>> RdmaManager::Search(TopoKey key) {
   return {{0, 1}};
 }
 
+std::optional<int> RdmaManager::SearchBySubnet(const uint8_t remoteGid[16]) {
+  // ionic NICs only support same-subnet RDMA. Given a remote endpoint's GID,
+  // find a local device whose GID table has an IPv4-mapped entry on the same /24.
+  bool remoteIpv4 = true;
+  for (int i = 0; i < 10; ++i) {
+    if (remoteGid[i] != 0) { remoteIpv4 = false; break; }
+  }
+  if (!remoteIpv4 || remoteGid[10] != 0xff || remoteGid[11] != 0xff) {
+    return std::nullopt;
+  }
+  uint8_t targetSubnet = remoteGid[14];
+
+  for (int devIdx = 0; devIdx < static_cast<int>(availDevices.size()); ++devIdx) {
+    auto& [device, portId] = availDevices[devIdx];
+    ibv_context* ibCtx = device->GetIbvContext();
+    if (!ibCtx) continue;
+
+    const ibv_port_attr* pa = device->GetPortAttr(portId);
+    int gidTableLen = pa ? static_cast<int>(pa->gid_tbl_len) : 16;
+
+    for (int gidIdx = 0; gidIdx < gidTableLen; ++gidIdx) {
+      union ibv_gid gid{};
+      if (ibv_query_gid(ibCtx, portId, gidIdx, &gid) != 0) continue;
+
+      bool isIpv4 = true;
+      for (int j = 0; j < 10; ++j) {
+        if (gid.raw[j] != 0) { isIpv4 = false; break; }
+      }
+      if (isIpv4 && gid.raw[10] == 0xff && gid.raw[11] == 0xff &&
+          gid.raw[14] == targetSubnet) {
+        MORI_IO_INFO("SearchBySubnet: dev {} ({}) GID[{}] matches remote subnet {}",
+                     devIdx, device->Name(), gidIdx, targetSubnet);
+        return devIdx;
+      }
+    }
+  }
+
+  MORI_IO_WARN("SearchBySubnet: no local device matches remote subnet {}", targetSubnet);
+  return std::nullopt;
+}
+
 /* ----------------------------------- Local Memory Management ---------------------------------- */
 std::optional<application::RdmaMemoryRegion> RdmaManager::GetLocalMemory(int devId,
                                                                          MemoryUniqueId id) {
@@ -652,6 +693,15 @@ void ControlPlaneServer::HandleControlPlaneProtocol(int fd) {
       assert(!candidates.empty());
       int rdevId = msg.devId;
       auto [devId, weight] = candidates[0];
+
+      // Prefer a local NIC on the same subnet as the initiator (ionic requirement).
+      auto subnetDev = rdma->SearchBySubnet(msg.eph.eth.gid);
+      if (subnetDev.has_value() && *subnetDev != devId) {
+        MORI_IO_INFO("RegEndpoint: subnet-match override dev {} -> {} for remote engine {}",
+                     devId, *subnetDev, msg.ekey);
+        devId = *subnetDev;
+      }
+
       application::RdmaEndpoint lep = rdma->CreateEndpoint(devId);
       rdma->ConnectEndpoint(msg.ekey, devId, lep, rdevId, msg.eph, msg.topo, weight);
       notif->RegisterEndpointByQpn(lep.handle.qpn);

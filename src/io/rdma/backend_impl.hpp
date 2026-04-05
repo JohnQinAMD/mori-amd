@@ -54,6 +54,7 @@ class RdmaManager {
 
   // Topology APIs
   std::vector<std::pair<int, int>> Search(TopoKey);
+  std::optional<int> SearchBySubnet(const uint8_t remoteGid[16]);
 
   // Local memory management APIs
   std::optional<application::RdmaMemoryRegion> GetLocalMemory(int ldevId, MemoryUniqueId);
